@@ -1,0 +1,119 @@
+name: Build StrengthSMP
+
+# Dieser Workflow entpackt die im Repository liegende Projekt-ZIP selbst,
+# baut das Plugin, führt die Tests aus und veröffentlicht die .jar unter "Releases".
+# Datei-Pfad im Repository: .github/workflows/build.yml
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versionsnummer, z. B. 1.0.0 (leer lassen = automatisch 1.0.<Laufnummer>)"
+        required: false
+        default: ""
+      paper_api:
+        description: "Paper-API-Version (leer lassen = neuester 26.4-Build wird automatisch gesucht)"
+        required: false
+        default: ""
+      java:
+        description: "Java-Version zum Bauen"
+        required: false
+        default: "25"
+  push:
+    paths:
+      - "*.zip"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Projekt-ZIP finden und entpacken
+        run: |
+          set -euo pipefail
+          mapfile -t ZIPS < <(find . -maxdepth 1 -type f -iname '*.zip' | sort)
+          if [ "${#ZIPS[@]}" -eq 0 ]; then
+            echo "::error::Keine ZIP-Datei im Hauptverzeichnis des Repositorys gefunden. Bitte die Projekt-ZIP hochladen (Add file -> Upload files)."
+            exit 1
+          fi
+          ZIP="${ZIPS[0]}"
+          for z in "${ZIPS[@]}"; do
+            if echo "$z" | grep -qi 'strength'; then ZIP="$z"; break; fi
+          done
+          echo "Verwende ZIP: $ZIP"
+          rm -rf project-src
+          mkdir -p project-src
+          unzip -q "$ZIP" -d project-src
+          ROOT=$(find project-src -maxdepth 3 -name build.gradle.kts -printf '%h\n' | head -n1)
+          if [ -z "$ROOT" ]; then
+            echo "::error::In der ZIP wurde keine build.gradle.kts gefunden."
+            exit 1
+          fi
+          echo "Projektordner: $ROOT"
+          echo "PROJECT_DIR=$ROOT" >> "$GITHUB_ENV"
+
+      - name: Java einrichten
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ github.event.inputs.java || '25' }}
+
+      - name: Gradle einrichten
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.1.0"
+
+      - name: Version und Paper-API bestimmen
+        run: |
+          set -euo pipefail
+          VERSION="${{ github.event.inputs.version }}"
+          VERSION="${VERSION#v}"
+          if [ -z "$VERSION" ]; then VERSION="1.0.${{ github.run_number }}"; fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+          PAPER_API="${{ github.event.inputs.paper_api }}"
+          if [ -z "$PAPER_API" ]; then
+            META=$(curl -fsSL https://repo.papermc.io/repository/maven-public/io/papermc/paper/paper-api/maven-metadata.xml || true)
+            PAPER_API=$(echo "$META" | grep -o '<version>26\.4[^<]*</version>' | sed -e 's/<[^>]*>//g' | tail -n1 || true)
+          fi
+          if [ -z "$PAPER_API" ]; then PAPER_API="26.4.build.+"; fi
+          echo "PAPER_API=$PAPER_API" >> "$GITHUB_ENV"
+          echo "Plugin-Version: $VERSION"
+          echo "Paper-API: $PAPER_API"
+
+      - name: Kompilieren, testen und .jar bauen
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: >
+          gradle build --no-daemon --stacktrace
+          -PpluginVersion=${{ env.VERSION }}
+          -PpaperApiVersion=${{ env.PAPER_API }}
+          -PjavaVersion=${{ github.event.inputs.java || '25' }}
+
+      - name: Testberichte hochladen
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testberichte
+          path: ${{ env.PROJECT_DIR }}/build/reports/tests
+          if-no-files-found: ignore
+
+      - name: Fertige .jar als Artefakt hochladen
+        uses: actions/upload-artifact@v4
+        with:
+          name: StrengthSMP-${{ env.VERSION }}
+          path: ${{ env.PROJECT_DIR }}/build/libs/StrengthSMP-*.jar
+
+      - name: GitHub-Release veröffentlichen
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION }}
+          name: StrengthSMP ${{ env.VERSION }}
+          body: |
+            Automatischer Build von StrengthSMP ${{ env.VERSION }} (Paper-API ${{ env.PAPER_API }}).
+            Die .jar-Datei unter "Assets" herunterladen und in den Ordner `plugins` des Servers legen.
+          files: ${{ env.PROJECT_DIR }}/build/libs/StrengthSMP-*.jar
